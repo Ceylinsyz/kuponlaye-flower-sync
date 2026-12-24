@@ -1,9 +1,8 @@
-name: CicekSepeti Catalog Sync
+﻿name: CicekSepeti Catalog Sync
 
 on:
   schedule:
-    # Public repo: free unlimited minutes -> every 10 minutes (can be "*/5 * * * *").
-    # Private repo: free 2,000 min/month -> change to "0 * * * *" (hourly).
+    # Public repo: free unlimited minutes -> every 10 minutes.
     - cron: '*/10 * * * *'
   workflow_dispatch:
 
@@ -30,7 +29,12 @@ jobs:
       - name: Pull CicekSepeti catalog
         run: node scripts/sync-flower-catalog.mjs
 
-      - name: Push catalog to KuponlaYe
+      - name: Push catalog to KuponlaYe (Cloudflare KV)
         env:
           FLOWER_SYNC_SECRET: ${{ secrets.FLOWER_SYNC_SECRET }}
         run: node scripts/upload-flower-catalog.mjs
+
+      - name: Sync live delivery day/time slots
+        env:
+          FLOWER_SYNC_SECRET: ${{ secrets.FLOWER_SYNC_SECRET }}
+        run: node scripts/sync-flower-delivery.mjs
