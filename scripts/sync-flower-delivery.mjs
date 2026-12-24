@@ -103,21 +103,34 @@ async function scrapeLocations(locations, dates) {
   const payload = JSON.stringify({locations, dates, probe: PROBE});
   const result = await evaluate(`(async()=>{
    const payload = ${payload};
+   const sleep = ms => new Promise(r => setTimeout(r, ms));
    const get = async (url) => {
     const r = await fetch(url, {headers: {'X-Requested-With': 'XMLHttpRequest'}, credentials: 'same-origin'});
     const text = await r.text();
-    try { return JSON.parse(text); } catch { return null; }
+    if (!r.ok) { const e = new Error('http_' + r.status); e.status = r.status; throw e; }
+    try { return JSON.parse(text); } catch { throw new Error('non_json'); }
    };
    const out = {};
+   let blocked = false;
    for (const loc of payload.locations) {
+    if (blocked) break;
     const key = loc.key;
     try {
      const address = loc.district + ', ' + loc.city;
-     let region = await get('/CitySelector/GetRegionIdByAddress?address=' + encodeURIComponent(address) + '&secondaryAddress=&addressId=&addressLat=&addressLong=');
-     let regionId = Number(region && region.RegionId);
-     if (!regionId) {
-      region = await get('/CitySelector/GetRegionIdByAddress?address=' + encodeURIComponent(loc.city) + '&secondaryAddress=&addressId=&addressLat=&addressLong=');
-      regionId = Number(region && region.RegionId);
+     let region = null, regionId = 0;
+     for (let attempt = 0; attempt < 2 && !regionId; attempt++) {
+      try {
+       region = await get('/CitySelector/GetRegionIdByAddress?address=' + encodeURIComponent(address) + '&secondaryAddress=&addressId=&addressLat=&addressLong=');
+       regionId = Number(region && region.RegionId);
+       if (!regionId) {
+        region = await get('/CitySelector/GetRegionIdByAddress?address=' + encodeURIComponent(loc.city) + '&secondaryAddress=&addressId=&addressLat=&addressLong=');
+        regionId = Number(region && region.RegionId);
+       }
+      } catch (err) {
+       if (err.status === 403 || err.status === 429) { blocked = true; throw err; }
+       if (attempt === 1) throw err;
+       await sleep(2000);
+      }
      }
      if (!regionId) { out[key] = {error: 'region_not_found'}; continue; }
      document.cookie = 'regionlist=' + regionId + '; path=/';
@@ -128,7 +141,17 @@ async function scrapeLocations(locations, dates) {
      const days = [];
      for (let i = 0; i < payload.dates.length; i++) {
       const d = payload.dates[i];
-      const dyn = await get('/Product/GetDynamicValuesJson?variantId=' + payload.probe.variantId + '&productId=' + payload.probe.productId + '&regionId=' + regionId + '&date=' + encodeURIComponent(d.dotted) + '&isSameDay=false&isSubscription=undefined&addressId=');
+      let dyn = null;
+      for (let attempt = 0; attempt < 2; attempt++) {
+       try {
+        dyn = await get('/Product/GetDynamicValuesJson?variantId=' + payload.probe.variantId + '&productId=' + payload.probe.productId + '&regionId=' + regionId + '&date=' + encodeURIComponent(d.dotted) + '&isSameDay=false&isSubscription=undefined&addressId=');
+        break;
+       } catch (err) {
+        if (err.status === 403 || err.status === 429) { blocked = true; throw err; }
+        if (attempt === 1) throw err;
+        await sleep(3000);
+       }
+      }
       const times = Array.isArray(dyn && dyn.DeliveryTimes) ? dyn.DeliveryTimes.map(x => ({value: String(x.Value || ''), text: String(x.Text || '')})).filter(x => x.text) : [];
       let available = true;
       if (!dyn) available = true;
@@ -143,12 +166,13 @@ async function scrapeLocations(locations, dates) {
        if (i === 0 && dyn.TodayIsDisabled === true) available = false;
       }
       days.push({date: d.iso, available, times});
-      await new Promise(r => setTimeout(r, 40));
+      await sleep(350);
      }
      out[key] = {city: loc.city, district: loc.district, regionId, updatedAt: Math.floor(Date.now() / 1000), days};
     } catch (error) {
      out[key] = {error: String(error && error.message || error)};
     }
+    await sleep(900);
    }
    return out;
   })()`);
@@ -177,7 +201,7 @@ if (outputFile) {
  locations = (Array.isArray(queueData.queue) ? queueData.queue : [])
   .filter(item => item && item.city && item.district)
   .sort((a, b) => (a.lastQueuedAt || 0) - (b.lastQueuedAt || 0))
-  .slice(0, 15)
+  .slice(0, 6)
   .map(item => ({key: item.key || trKey(item.city, item.district), city: item.city, district: item.district}));
 }
 if (!locations.length) {
@@ -200,7 +224,12 @@ if (outputFile) {
  fs.writeFileSync(outputFile, JSON.stringify({updatedAt: Math.floor(Date.now() / 1000), schedules}, null, 1));
  console.log('Wrote', outputFile, Object.keys(schedules).length, 'schedule(s)');
 } else {
- if (!Object.keys(schedules).length) { console.error('No schedule fetched.'); process.exit(1); }
- const done = await workerJson(BASE + '/api/flower/delivery-ingest', {method: 'POST', body: JSON.stringify({schedules})});
- console.log('Delivery schedules saved:', done.updated, 'updated,', done.schedules, 'total');
+ if (!Object.keys(schedules).length) { console.warn('No schedule fetched this run; queue kept for retry.'); process.exit(0); }
+ try {
+  const done = await workerJson(BASE + '/api/flower/delivery-ingest', {method: 'POST', body: JSON.stringify({schedules})});
+  console.log('Delivery schedules saved:', done.updated, 'updated,', done.schedules, 'total');
+ } catch (error) {
+  console.warn('Delivery ingest failed; will retry next run:', error.message);
+  process.exit(0);
+ }
 }
