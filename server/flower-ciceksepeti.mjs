@@ -10,6 +10,103 @@ import {
 import {signFlowerItem} from './flower-tokens.mjs';
 
 const PAGE_SIZE = 30;
+let snapshotCache = {expires: 0, data: null};
+
+function normalizeCatalogRow(raw) {
+ return {
+  category: String(raw.category || 'all'), id: String(raw.id || ''),
+  position: Number.isSafeInteger(raw.position) ? raw.position : Number(raw.position) || 0,
+  product_category: raw.product_category || raw.productCategory || raw.category || 'all',
+  name: raw.name, price_cents: raw.price_cents ?? raw.priceCents,
+  old_price_cents: raw.old_price_cents ?? raw.oldPriceCents ?? null,
+  image: raw.image || '', url: raw.url || '',
+  review_count: raw.review_count ?? raw.reviewCount ?? null,
+  rating: raw.rating ?? null, badge: raw.badge ?? null,
+  delivery: raw.delivery || 'Aynı Gün Ücretsiz Teslimat',
+  synced_at: raw.synced_at ?? raw.syncedAt ?? null,
+  search_text: raw.search_text ?? raw.searchText ?? ''
+ };
+}
+
+function buildSnapshotFromRows(rawRows) {
+ const rows = [], byCategory = new Map(), counts = {}, unique = new Map();
+ for (const raw of rawRows) {
+  const row = normalizeCatalogRow(raw);
+  if (!row.id || !row.name || !row.category) continue;
+  rows.push(row);
+  let list = byCategory.get(row.category);
+  if (!list) { list = []; byCategory.set(row.category, list); }
+  list.push(row);
+  counts[row.category] = (counts[row.category] || 0) + 1;
+  if (!unique.has(row.id)) unique.set(row.id, row);
+ }
+ for (const list of byCategory.values()) list.sort((a, b) => a.position - b.position);
+ return {rows, byCategory, counts, uniqueRows: [...unique.values()], byId: unique};
+}
+
+function buildSnapshotFromCompact(parsed) {
+ const rows = [];
+ for (const item of parsed.products) {
+  if (!Array.isArray(item) || !item[0] || !item[1]) continue;
+  rows.push({
+   category: 'all', id: String(item[0]), position: 0, product_category: item[2] || 'all',
+   name: String(item[1]), price_cents: item[3], old_price_cents: item[4] ?? null,
+   image: item[5] || '', url: item[6] || '', review_count: item[7] ?? null,
+   rating: item[8] ?? null, badge: item[9] ?? null,
+   delivery: item[10] || 'Aynı Gün Ücretsiz Teslimat',
+   synced_at: parsed.syncedAt ?? null, search_text: item[11] || ''
+  });
+ }
+ const byId = new Map(rows.map(row => [row.id, row]));
+ const byCategory = new Map(), counts = {};
+ for (const [category, ids] of Object.entries(parsed.categories || {})) {
+  if (!Array.isArray(ids)) continue;
+  const list = [];
+  for (const id of ids) {
+   const row = byId.get(String(id));
+   if (row) list.push(row);
+  }
+  byCategory.set(category, list);
+  counts[category] = list.length;
+ }
+ return {rows, byCategory, counts, uniqueRows: rows, byId};
+}
+
+async function loadKvSnapshot(env) {
+ const kv = env.FLOWER_CATALOG;
+ if (!kv) return null;
+ if (snapshotCache.data && snapshotCache.expires > Date.now()) return snapshotCache.data;
+ try {
+  const text = await kv.get('catalog-v1.json', {type: 'text', cacheTtl: 60});
+  if (!text) return null;
+  const parsed = JSON.parse(text);
+  let snapshot = null;
+  if (Array.isArray(parsed?.products) && parsed.categories && typeof parsed.categories === 'object') {
+   snapshot = buildSnapshotFromCompact(parsed);
+  } else if (Array.isArray(parsed?.rows)) {
+   snapshot = buildSnapshotFromRows(parsed.rows);
+  }
+  if (!snapshot || !snapshot.rows.length) return null;
+  snapshotCache = {expires: Date.now() + 30000, data: snapshot};
+  return snapshot;
+ } catch (error) {
+  console.warn('flower_kv_catalog_failed', error?.message || 'error');
+  return null;
+ }
+}
+
+async function catalogFromSnapshot(env, snapshot, {city, district, category, page, product}) {
+ const list = snapshot.byCategory.get(category);
+ if (!list || !list.length) return null;
+ const total = list.length, start = (page - 1) * PAGE_SIZE;
+ const items = await Promise.all(list.slice(start, start + PAGE_SIZE).map(row =>
+  signCatalogItem(env, rowToCatalogItem(row, category))));
+ return {
+  live: true, source: 'flower_catalog', city, district, category, page, totalCount: total,
+  hasNextPage: start + PAGE_SIZE < total, items, categories: buildCategories(snapshot.counts),
+  cities: TR_CITIES, maxCartCents: FLOWER_MAX_CART_CENTS, maxQty: FLOWER_MAX_QTY, product
+ };
+}
 
 export const FLOWER_CATEGORY_HANDLES = {
  all: 'cicek',
@@ -169,6 +266,30 @@ export async function flowerSearchCatalog(env, {q, page, city, district, categor
  const cleanCategory = Object.prototype.hasOwnProperty.call(FLOWER_CATEGORY_HANDLES, category) ? category : 'all';
  const start = (cleanPage - 1) * PAGE_SIZE;
 
+ if (tokens.length) {
+  const snapshot = await loadKvSnapshot(env);
+  if (snapshot) {
+   const scored = [];
+   for (const row of snapshot.uniqueRows) {
+    const text = row.search_text || foldSearch(row.name);
+    let score = 0;
+    for (const token of tokens) if (text.includes(token)) score += token.length >= 4 ? 3 : 1;
+    if (phrase && text.includes(phrase)) score += 8;
+    if (score > 0) scored.push({row, score});
+   }
+   scored.sort((a, b) => b.score - a.score || (Number(b.row.rating) || 0) - (Number(a.row.rating) || 0) ||
+    String(a.row.name).localeCompare(String(b.row.name), 'tr'));
+   const totalCount = scored.length;
+   const items = await Promise.all(scored.slice(start, start + PAGE_SIZE).map(({row}) =>
+    signCatalogItem(env, rowToCatalogItem(row, cleanCategory))));
+   return {
+    live: true, source: 'flower_catalog', search: raw, city: cleanCity, district: cleanDistrict, category: cleanCategory,
+    page: cleanPage, totalCount, hasNextPage: start + PAGE_SIZE < totalCount, items,
+    categories: buildCategories(snapshot.counts), cities: TR_CITIES, maxCartCents: FLOWER_MAX_CART_CENTS, maxQty: FLOWER_MAX_QTY, product
+   };
+  }
+ }
+
  let dbOk = false, scoredRows = [], counts = {};
  if (env.DB && tokens.length) {
   try {
@@ -247,17 +368,67 @@ function geoCacheSet(key, value) {
  if (geoCache.size > 400) geoCache.clear();
  geoCache.set(key, {expires: Date.now() + 60 * 60 * 1000, value});
 }
+const GEO_ABBREVIATIONS = new Map(Object.entries({
+ mah: 'mahallesi', mahalle: 'mahallesi', mahallesi: 'mahallesi', mh: 'mahallesi',
+ sk: 'sokak', sok: 'sokak', sokak: 'sokak',
+ cad: 'caddesi', cd: 'caddesi', cadde: 'caddesi', caddesi: 'caddesi',
+ bul: 'bulvarı', blv: 'bulvarı', bulvar: 'bulvarı', bulvarı: 'bulvarı'
+}));
+
+// Nominatim only matches full words ("mah" and "46/22sk" return zero). Expand the
+// common Turkish address abbreviations and split attached suffixes before asking it.
+export function normalizeGeoQuery(value) {
+ let text = String(value || '').toLocaleLowerCase('tr-TR')
+  .replace(/[.,;:()[\]{}"'`]/g, ' ')
+  .replace(/\s+/g, ' ').trim();
+ if (!text) return '';
+ text = text.replace(/(\d)(sk|sok|cad|cd|mah|mh|bul|blv)(?=\s|$)/gu, '$1 $2');
+ text = text.split(' ').map(token => {
+  const bare = token.replace(/\.+$/g, '');
+  return GEO_ABBREVIATIONS.get(bare) || token;
+ }).join(' ');
+ return text.replace(/\s+/g, ' ').trim().slice(0, 180);
+}
+
+async function nominatimSearch(query) {
+ const url = 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=tr&limit=6&accept-language=tr&q=' + encodeURIComponent(query);
+ try {
+  const response = await fetch(url, {
+   headers: {Accept: 'application/json', 'Accept-Language': 'tr', 'User-Agent': 'KuponlaYe/1.0 (https://kuponlaye.com)'},
+   signal: AbortSignal.timeout(9000)
+  });
+  if (!response.ok) return null;
+  const data = await response.json();
+  return Array.isArray(data) ? data : null;
+ } catch { return null; }
+}
+
 // Proxied OpenStreetMap geocoding for the map pin picker (Nominatim usage policy friendly:
 // Norwegian egress is not blocked and results are cached; the browser never talks to OSM directly).
 export async function flowerGeocode(kind, {q, lat, lon}) {
+ const normalized = kind === 'search' ? normalizeGeoQuery(q) : '';
  const key = kind === 'search'
-  ? 'search:' + String(q).toLocaleLowerCase('tr-TR')
+  ? 'search:' + normalized
   : 'reverse:' + (Math.round(Number(lat) * 10000) / 10000) + ',' + (Math.round(Number(lon) * 10000) / 10000);
  const cached = geoCacheGet(key);
  if (cached !== undefined) return cached;
- const url = kind === 'search'
-  ? 'https://nominatim.openstreetmap.org/search?format=jsonv2&addressdetails=1&countrycodes=tr&limit=6&accept-language=tr&q=' + encodeURIComponent(q)
-  : 'https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&accept-language=tr&lat=' + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon);
+ if (kind === 'search') {
+  if (normalized.length < 2) return [];
+  const candidates = [normalized];
+  const tokens = normalized.split(' ');
+  for (let drop = 1; drop <= 2 && tokens.length - drop >= 2; drop++) {
+   const candidate = tokens.slice(0, tokens.length - drop).join(' ');
+   if (!candidates.includes(candidate)) candidates.push(candidate);
+  }
+  let results = [];
+  for (const candidate of candidates) {
+   const data = await nominatimSearch(candidate);
+   if (data && data.length) { results = data; break; }
+  }
+  geoCacheSet(key, results);
+  return results;
+ }
+ const url = 'https://nominatim.openstreetmap.org/reverse?format=jsonv2&addressdetails=1&accept-language=tr&lat=' + encodeURIComponent(lat) + '&lon=' + encodeURIComponent(lon);
  let data = null;
  try {
   const response = await fetch(url, {
@@ -270,14 +441,53 @@ export async function flowerGeocode(kind, {q, lat, lon}) {
  return data;
 }
 
+export async function flowerProductById(env, {id, city}) {
+ const rawId = String(id || '').trim().slice(0, 120);
+ if (rawId.length < 2) return null;
+ const snapshot = await loadKvSnapshot(env);
+ if (snapshot) {
+  const row = snapshot.byId.get(rawId);
+  if (row) return signCatalogItem(env, rowToCatalogItem(row, 'all'));
+ }
+ let item = null;
+ if (env.DB) {
+  try {
+   const row = await env.DB.prepare(`SELECT * FROM flower_catalog WHERE id=? ORDER BY CASE category WHEN 'all' THEN 0 ELSE 1 END, position LIMIT 1`)
+    .bind(rawId).first();
+   if (row) item = rowToCatalogItem(row, 'all');
+  } catch (error) {
+   console.warn('flower_product_db_failed', error?.message || 'error');
+  }
+ }
+ if (!item) {
+  const base = buildFlowerCatalog(isFlowerCity(city) ? city : '', {});
+  const found = (base.items || []).find(entry => entry.id === rawId);
+  if (found) {
+   const delivery = found.sameDayOnly ? 'Aynı Gün Ücretsiz Teslimat'
+    : base.sameDay === false ? '1-3 İş Günü Teslimat'
+    : base.sameDay === true ? 'Aynı Gün Ücretsiz Teslimat' : 'Konumuna Göre Teslimat';
+   item = {...found, delivery};
+  }
+ }
+ if (!item) return null;
+ return signCatalogItem(env, item);
+}
+
 export async function flowerStoreCatalog(env, {city, district, category, page, product}) {
  const cleanCity = isFlowerCity(city) ? city : '';
  const cleanDistrict = typeof district === 'string' ? district.trim().slice(0, 60) : '';
  const cleanCategory = Object.prototype.hasOwnProperty.call(FLOWER_CATEGORY_HANDLES, category) ? category : 'all';
  const cleanPage = Number.isSafeInteger(page) && page >= 1 && page <= 500 ? page : 1;
- if (cleanCity && env.DB) {
-  const synced = await syncedCatalog(env, {city: cleanCity, district: cleanDistrict, category: cleanCategory, page: cleanPage, product});
-  if (synced) return synced;
+ if (cleanCity) {
+  const snapshot = await loadKvSnapshot(env);
+  if (snapshot) {
+   const fromKv = await catalogFromSnapshot(env, snapshot, {city: cleanCity, district: cleanDistrict, category: cleanCategory, page: cleanPage, product});
+   if (fromKv) return fromKv;
+  }
+  if (env.DB) {
+   const synced = await syncedCatalog(env, {city: cleanCity, district: cleanDistrict, category: cleanCategory, page: cleanPage, product});
+   if (synced) return synced;
+  }
  }
  return fallbackCatalog(env, {city: cleanCity, district: cleanDistrict, category: cleanCategory, page: cleanPage, product});
 }
