@@ -107,13 +107,25 @@ for (let i = 0; i < allRows.length; i += 100) {
  statements.push(`INSERT OR REPLACE INTO flower_catalog(${columns}) VALUES ${values.join(',')};`);
 }
 fs.mkdirSync('work', {recursive: true});
-fs.writeFileSync('work/flower-catalog.sql', statements.join('\n') + '\n');
-const jsonRows = allRows.map(row => ({
- category: row.category, id: row.id, position: row.position, productCategory: row.productCategory,
- name: row.name, priceCents: row.priceCents, oldPriceCents: row.oldPriceCents ?? null,
- image: row.image, url: row.url, reviewCount: row.reviewCount ?? null, rating: row.rating ?? null,
- badge: row.badge ?? null, delivery: row.delivery || 'Aynı Gün Ücretsiz Teslimat',
- syncedAt, searchText: row.searchText
-}));
-fs.writeFileSync('work/flower-catalog.json', JSON.stringify({rows: jsonRows}));
-console.log(`Wrote work/flower-catalog.sql + work/flower-catalog.json: ${allRows.length} rows, ${(fs.statSync('work/flower-catalog.sql').size / 1024).toFixed(0)} KB`);
+// Compact snapshot for Cloudflare KV: unique products once, category id lists in display order.
+// No D1 catalog tables are written any more; the Worker reads this single KV value.
+const products = new Map();
+const categoryLists = new Map();
+for (const row of allRows) {
+ if (!products.has(row.id)) {
+  products.set(row.id, [row.id, row.name, row.productCategory || row.category, row.priceCents,
+   row.oldPriceCents ?? null, row.image, row.url, row.reviewCount ?? null, row.rating ?? null,
+   row.badge ?? null, row.delivery || 'Aynı Gün Ücretsiz Teslimat', row.searchText || fold(row.name)]);
+ }
+ if (!categoryLists.has(row.category)) categoryLists.set(row.category, []);
+ categoryLists.get(row.category).push([row.position, row.id]);
+}
+const categories = {};
+for (const [key, list] of categoryLists) {
+ list.sort((a, b) => a[0] - b[0]);
+ categories[key] = list.map(entry => entry[1]);
+}
+const snapshot = {v: 1, syncedAt, products: [...products.values()], categories};
+fs.writeFileSync('work/flower-catalog.json', JSON.stringify(snapshot));
+const kb = (fs.statSync('work/flower-catalog.json').size / 1024).toFixed(0);
+console.log(`Wrote work/flower-catalog.json (KV snapshot): ${products.size} unique products, ${allRows.length} category rows, ${kb} KB`);
