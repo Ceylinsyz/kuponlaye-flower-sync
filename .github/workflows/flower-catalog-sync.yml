@@ -1,0 +1,36 @@
+name: CicekSepeti Catalog Sync
+
+on:
+  schedule:
+    # Public repo: free unlimited minutes -> every 10 minutes (can be "*/5 * * * *").
+    # Private repo: free 2,000 min/month -> change to "0 * * * *" (hourly).
+    - cron: '*/10 * * * *'
+  workflow_dispatch:
+
+concurrency:
+  group: flower-catalog-sync
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Pull CicekSepeti catalog
+        run: node scripts/sync-flower-catalog.mjs
+
+      - name: Push catalog to KuponlaYe
+        env:
+          FLOWER_SYNC_SECRET: ${{ secrets.FLOWER_SYNC_SECRET }}
+        run: node scripts/upload-flower-catalog.mjs
