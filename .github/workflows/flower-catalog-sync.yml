@@ -35,6 +35,7 @@ jobs:
         run: node scripts/upload-flower-catalog.mjs
 
       - name: Sync live delivery day/time slots
+        continue-on-error: true
         env:
           FLOWER_SYNC_SECRET: ${{ secrets.FLOWER_SYNC_SECRET }}
         run: node scripts/sync-flower-delivery.mjs
