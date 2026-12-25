@@ -90,14 +90,17 @@ async function scrapeLocations(locations, dates) {
   };
   await send('Page.enable');
   await send('Runtime.enable');
-  await send('Page.navigate', {url: PROBE_URL});
-  let ready = false;
-  for (let i = 0; i < 50; i++) {
-   await sleep(600);
-   ready = await evaluate(`!!document.querySelector('.js-product-datas')`);
-   if (ready) break;
+  async function loadProbe() {
+   await send('Page.navigate', {url: PROBE_URL});
+   for (let i = 0; i < 50; i++) {
+    await sleep(600);
+    if (await evaluate(`!!document.querySelector('.js-product-datas')`)) return true;
+   }
+   return false;
   }
-  if (!ready) throw new Error('ÇiçekSepeti ürün sayfası yüklenemedi.');
+  let ready = await loadProbe();
+  if (!ready) { await sleep(2500); ready = await loadProbe(); }
+  if (!ready) throw new Error('CicekSepeti product page did not load');
   await sleep(1500);
 
   const payload = JSON.stringify({locations, dates, probe: PROBE});
@@ -185,6 +188,7 @@ async function scrapeLocations(locations, dates) {
  }
 }
 
+try {
 const dates = istanbulDates(7);
 let locations = [];
 let outputFile = process.env.DELIVERY_OUT || '';
@@ -232,4 +236,9 @@ if (outputFile) {
   console.warn('Delivery ingest failed; will retry next run:', error.message);
   process.exit(0);
  }
+}
+
+} catch (error) {
+ console.warn('delivery_sync_skipped', error?.message || error);
+ process.exit(0);
 }
